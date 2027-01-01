@@ -4,9 +4,9 @@ from google import genai
 from google.genai import types
 import config
 
-REQUEST_TIMEOUT_S = 80   # Timeout for a single Gemini call
+REQUEST_TIMEOUT_S = 35   # Timeout for a single Gemini call (leaves time for fallback)
 TOTAL_BUDGET_S = 130     # Whole retry/fallback chain must finish before the frontend's limit
-MAX_RETRIES = 4          # Attempts per model for overload errors
+MAX_RETRIES = 2          # Keep low so fallback model still gets enough time
 RETRYABLE_MARKERS = ("503", "UNAVAILABLE", "429")
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
@@ -29,7 +29,6 @@ def get_gemini_client():
     )
 
 def _is_client_timeout(err):
-    # Our own HTTP client gave up waiting. Retrying would only wait again.
     return "timed out" in str(err).lower()
 
 def call_gemini_with_fallback(client, contents, gen_config):
@@ -43,25 +42,33 @@ def call_gemini_with_fallback(client, contents, gen_config):
         for attempt in range(MAX_RETRIES):
             if time.monotonic() >= deadline:
                 break
+            t0 = time.monotonic()
+            print(f"[Gemini] Trying {model} (attempt {attempt + 1}/{MAX_RETRIES})...", flush=True)
             try:
-                return client.models.generate_content(
+                resp = client.models.generate_content(
                     model=model,
                     contents=contents,
                     config=gen_config,
                 )
+                print(f"[Gemini] {model} responded in {time.monotonic() - t0:.1f}s", flush=True)
+                return resp
             except Exception as e:
                 last_err = e
+                elapsed = time.monotonic() - t0
+                print(f"[Gemini] {model} failed after {elapsed:.1f}s: {e}", flush=True)
                 if _is_client_timeout(e):
-                    raise GeminiTimeout(f"Gemini did not respond within {REQUEST_TIMEOUT_S}s: {e}") from e
+                    break
                 if any(m in str(e) for m in RETRYABLE_MARKERS):
-                    wait = min(2.0 * (2 ** attempt), 15.0)  # 2s, 4s, 8s, ...
+                    if attempt == MAX_RETRIES - 1:
+                        break
+                    wait = min(2.0 * (2 ** attempt), 15.0)
                     if time.monotonic() + wait >= deadline:
                         break
+                    print(f"[Gemini] Waiting {wait:.1f}s before retry...", flush=True)
                     time.sleep(wait)
                     continue
-                # Gemini-side deadline (504), bad model name, etc.: try the next model
                 break
 
-    if time.monotonic() >= deadline:
-        raise GeminiTimeout(f"Gemini time budget of {TOTAL_BUDGET_S}s exhausted. Last error: {last_err}")
+    if time.monotonic() >= deadline or (last_err and _is_client_timeout(last_err)):
+        raise GeminiTimeout(f"Gemini time budget exhausted (limit {TOTAL_BUDGET_S}s). Last error: {last_err}")
     raise Exception(f"Gemini API error: {last_err}")
